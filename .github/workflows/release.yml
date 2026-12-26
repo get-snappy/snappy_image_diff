@@ -3,15 +3,43 @@ name: Build precompiled NIFs
 on:
   pull_request:
   push:
-    tags:
-      - "*"
+    branches:
+      - main
+  workflow_dispatch:
 
 jobs:
+  check_version:
+    name: Check release version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      should_release: ${{ steps.version.outputs.should_release }}
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Check if version tag already exists
+        id: version
+        shell: bash
+        run: |
+          VERSION=$(sed -n 's/^  @version "\(.*\)"/\1/p' mix.exs | head -n1)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          elif git ls-remote --exit-code --tags origin "refs/tags/${VERSION}" >/dev/null 2>&1; then
+            echo "Tag ${VERSION} already exists; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New version ${VERSION} detected; will release."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build_release:
     name: NIF ${{ matrix.nif }} - ${{ matrix.job.target }} (${{ matrix.job.os }})
+    needs: check_version
+    if: github.event_name == 'pull_request' || needs.check_version.outputs.should_release == 'true'
     runs-on: ${{ matrix.job.os }}
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -39,12 +67,6 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@v7
 
-      - name: Extract project version
-        shell: bash
-        run: |
-          # Get the project version from mix.exs
-          echo "PROJECT_VERSION=$(sed -n 's/^  @version "\(.*\)"/\1/p' mix.exs | head -n1)" >> $GITHUB_ENV
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -56,7 +78,7 @@ jobs:
         uses: philss/rustler-precompiled-action@v1.1.5
         with:
           project-name: snappy_image_diff
-          project-version: ${{ env.PROJECT_VERSION }}
+          project-version: ${{ needs.check_version.outputs.version }}
           target: ${{ matrix.job.target }}
           nif-version: ${{ matrix.nif }}
           use-cross: ${{ matrix.job.use-cross }}
@@ -68,25 +90,31 @@ jobs:
           name: ${{ steps.build-crate.outputs.file-name }}
           path: ${{ steps.build-crate.outputs.file-path }}
 
-      - name: Publish archives and packages
-        uses: softprops/action-gh-release@v3
-        with:
-          files: |
-            ${{ steps.build-crate.outputs.file-path }}
-        if: startsWith(github.ref, 'refs/tags/')
-
   publish_hex:
-    name: Publish to Hex.pm
-    needs: build_release
-    if: startsWith(github.ref, 'refs/tags/')
+    name: Release & Publish to Hex.pm
+    needs: [check_version, build_release]
+    if: needs.check_version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     environment: release
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7
+
+      - name: Download built NIF artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release and upload NIFs
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.check_version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          files: release-artifacts/*
 
       - name: Set up Elixir and OTP
         uses: erlef/setup-beam@v1
