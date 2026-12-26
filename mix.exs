@@ -1,6 +1,6 @@
 defmodule SnappyImageDiff.MixProject do
   use Mix.Project
-  @version "0.5.0"
+  @version "0.6.0"
 
   def project do
     [
@@ -34,7 +34,7 @@ defmodule SnappyImageDiff.MixProject do
       licenses: ["MIT"],
       maintainers: ["Martin Feckie"],
       links: %{
-        "Github" => "https://github.com/mfeckie/snappy_image_diff"
+        "Github" => "https://github.com/get-snappy/snappy_image_diff"
       },
       files: ["lib", "native", "README.md", "LICENSE", "mix.exs", "checksum-*.exs"],
       exclude_patterns: [

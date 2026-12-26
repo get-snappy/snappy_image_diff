@@ -6,7 +6,7 @@ defmodule SnappyImageDiff do
     otp_app: :snappy_image_diff,
     crate: :snappy_image_diff,
     version: version,
-    base_url: "https://github.com/mfeckie/snappy_image_diff/releases/download/#{version}",
+    base_url: "https://github.com/get-snappy/snappy_image_diff/releases/download/#{version}",
     force_build: System.get_env("FORCE_COMPILE") in ["1", "true"],
     nif_versions: ["2.15", "2.16", "2.17"],
     targets: [
@@ -183,6 +183,71 @@ defmodule SnappyImageDiff do
 
   @doc false
   def region_crops_nif(_baseline_png, _current_png, _options),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @shift_defaults [
+    threshold: 4,
+    max_shift: 64,
+    min_explained: 0.5,
+    region: nil
+  ]
+
+  @doc """
+  Estimate the dominant `(dx, dy)` translation of content from `baseline_png`
+  to `current_png` (e.g. `dy: 10` means content moved down 10px).
+
+  Returns `{:ok, %{dx: int, dy: int, match_ratio: float, explained: float}}`
+  when a shift explains at least `:min_explained` of the changed pixels, or
+  `{:ok, nil}` for identical images or non-shift changes (such as colour-only
+  diffs).
+
+  Errors: `:dimension_mismatch`, `:decode_error`, `:too_large` (over 50 MP).
+
+  ## Options
+
+    * `:threshold` - per-channel difference a pixel must exceed to count as
+      changed (default `#{@shift_defaults[:threshold]}`)
+    * `:max_shift` - maximum shift in pixels to search on each axis (default
+      `#{@shift_defaults[:max_shift]}`)
+    * `:min_explained` - minimum fraction (0.0..1.0) of changed pixels that
+      must be explained by the shift (default `#{@shift_defaults[:min_explained]}`)
+    * `:region` - optional `%{x: x, y: y, width: w, height: h}` map to restrict
+      analysis to a single region instead of the whole page (default `nil`)
+  """
+  def detect_shift(baseline_png, current_png, opts \\ [])
+      when is_binary(baseline_png) and is_binary(current_png) do
+    options =
+      opts
+      |> Keyword.validate!(@shift_defaults)
+      |> Map.new(&validate_shift_option/1)
+
+    detect_shift_nif(baseline_png, current_png, options)
+  end
+
+  defp validate_shift_option({:threshold, value} = option) when value in 0..255, do: option
+
+  defp validate_shift_option({:max_shift, value} = option)
+       when is_integer(value) and value >= 0,
+       do: option
+
+  defp validate_shift_option({:min_explained, value})
+       when is_number(value) and value >= 0 and value <= 1,
+       do: {:min_explained, value / 1}
+
+  defp validate_shift_option({:region, nil}), do: {:region, nil}
+
+  defp validate_shift_option({:region, %{x: x, y: y, width: w, height: h}})
+       when is_integer(x) and x >= 0 and is_integer(y) and y >= 0 and is_integer(w) and w > 0 and
+              is_integer(h) and h > 0 do
+    {:region, %{x: x, y: y, width: w, height: h}}
+  end
+
+  defp validate_shift_option({key, value}) do
+    raise ArgumentError, "invalid value for #{inspect(key)}: #{inspect(value)}"
+  end
+
+  @doc false
+  def detect_shift_nif(_baseline_png, _current_png, _options),
     do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """

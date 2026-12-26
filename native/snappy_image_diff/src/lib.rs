@@ -1,6 +1,7 @@
 mod decode;
 mod fit;
 mod regions;
+mod shift;
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{imageops, DynamicImage, ImageEncoder, RgbaImage};
@@ -224,6 +225,72 @@ fn region_crops<'a>(
         coverage: detection.coverage,
         regions,
     })
+}
+
+#[derive(NifMap)]
+struct ShiftRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(NifMap)]
+struct ShiftOptions {
+    threshold: u8,
+    max_shift: u32,
+    min_explained: f64,
+    region: Option<ShiftRect>,
+}
+
+impl From<&ShiftOptions> for shift::Options {
+    fn from(options: &ShiftOptions) -> Self {
+        shift::Options {
+            threshold: options.threshold,
+            max_shift: options.max_shift,
+            min_explained: options.min_explained,
+            region: options.region.as_ref().map(|r| regions::Rect {
+                x0: r.x,
+                y0: r.y,
+                x1: r.x.saturating_add(r.width),
+                y1: r.y.saturating_add(r.height),
+            }),
+        }
+    }
+}
+
+#[derive(NifMap)]
+struct ShiftResult {
+    dx: i32,
+    dy: i32,
+    match_ratio: f64,
+    explained: f64,
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn detect_shift_nif<'a>(
+    env: Env<'a>,
+    baseline: Binary,
+    current: Binary,
+    options: ShiftOptions,
+) -> NifResult<Term<'a>> {
+    reply(env, detect_shift(&baseline, &current, &options))
+}
+
+fn detect_shift(
+    baseline: &[u8],
+    current: &[u8],
+    options: &ShiftOptions,
+) -> Result<Option<ShiftResult>, Atom> {
+    let baseline = decode::rgba(baseline)?;
+    let current = decode::rgba(current)?;
+    let found = shift::detect(&baseline, &current, &options.into())?;
+    Ok(found.map(|s| ShiftResult {
+        dx: s.dx,
+        dy: s.dy,
+        match_ratio: s.match_ratio,
+        explained: s.explained,
+    }))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
