@@ -129,6 +129,8 @@ jobs:
         run: mix deps.get
 
       - name: Download precompiled NIFs and generate checksum file
+        env:
+          FORCE_COMPILE: "1"
         run: mix rustler_precompiled.download SnappyImageDiff --all --print
 
       - name: Publish package to Hex.pm (OIDC Trusted Publishing)
