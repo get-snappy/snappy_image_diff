@@ -6,7 +6,7 @@ defmodule SnappyImageDiff do
     otp_app: :snappy_image_diff,
     crate: :snappy_image_diff,
     version: version,
-    base_url: "https://github.com/mfeckie/snappy_image_diff/releases/download/#{version}",
+    base_url: "https://github.com/get-snappy/snappy_image_diff/releases/download/#{version}",
     force_build: System.get_env("FORCE_COMPILE") in ["1", "true"],
     nif_versions: ["2.15", "2.16", "2.17"],
     targets: [
