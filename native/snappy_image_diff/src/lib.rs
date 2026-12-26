@@ -8,6 +8,8 @@ use image::{imageops, DynamicImage, ImageEncoder, RgbaImage};
 use image_compare::Algorithm;
 use rustler::types::atom::{self, Atom};
 use rustler::{Binary, Encoder, Env, NewBinary, NifMap, NifResult, Term};
+use std::fs::File;
+use std::io::BufWriter;
 
 rustler::atoms! {
     decode_error,
@@ -19,6 +21,19 @@ rustler::atoms! {
     write_failure,
     too_large,
     encode_error,
+}
+
+fn save_fast_png(image: &DynamicImage, path: &str) -> Result<(), ()> {
+    let file = File::create(path).map_err(|_| ())?;
+    let writer = BufWriter::new(file);
+    PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(
+            image.as_bytes(),
+            image.width(),
+            image.height(),
+            image.color().into(),
+        )
+        .map_err(|_| ())
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -38,13 +53,22 @@ pub fn diff<'a>(
         Err(_) => return Ok((atom::error(), comparison_image_not_found()).encode(env)),
     };
 
+    if before.dimensions() != after.dimensions() {
+        return Ok((atom::error(), dimension_mismatch()).encode(env));
+    }
+
+    if before.as_raw() == after.as_raw() {
+        return Ok((atom::ok(), images_match()).encode(env));
+    }
+
     match image_compare::rgb_similarity_structure(&Algorithm::RootMeanSquared, &before, &after) {
         Ok(result) => {
             if result.score == 1.0 {
                 return Ok((atom::ok(), images_match()).encode(env));
             } else {
                 let output_file = format!("{}.png", output_path);
-                match result.image.to_color_map().save(&output_file) {
+                let diff_image = result.image.to_color_map();
+                match save_fast_png(&diff_image, &output_file) {
                     Ok(_) => {
                         return Ok(
                             (atom::error(), different(), result.score, output_file).encode(env)
@@ -69,6 +93,14 @@ pub fn score<'a>(env: Env<'a>, before_path: &str, after_path: &str) -> NifResult
         Ok(image) => image.to_rgb8(),
         Err(_) => return Ok((atom::error(), comparison_image_not_found()).encode(env)),
     };
+
+    if before.dimensions() != after.dimensions() {
+        return Ok((atom::error(), dimension_mismatch()).encode(env));
+    }
+
+    if before.as_raw() == after.as_raw() {
+        return Ok((atom::ok(), images_match()).encode(env));
+    }
 
     match image_compare::rgb_similarity_structure(&Algorithm::RootMeanSquared, &before, &after) {
         Ok(result) => {
