@@ -10,6 +10,8 @@ jobs:
   build_release:
     name: NIF ${{ matrix.nif }} - ${{ matrix.job.target }} (${{ matrix.job.os }})
     runs-on: ${{ matrix.job.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -72,3 +74,33 @@ jobs:
           files: |
             ${{ steps.build-crate.outputs.file-path }}
         if: startsWith(github.ref, 'refs/tags/')
+
+  publish_hex:
+    name: Publish to Hex.pm
+    needs: build_release
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Set up Elixir and OTP
+        uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.18"
+          otp-version: "27"
+
+      - name: Install latest Hex
+        run: mix local.hex --force
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      - name: Download precompiled NIFs and generate checksum file
+        run: mix rustler_precompiled.download SnappyImageDiff --all --print
+
+      - name: Publish package to Hex.pm (OIDC Trusted Publishing)
+        run: mix hex.publish --yes
