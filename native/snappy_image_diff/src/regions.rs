@@ -1,5 +1,4 @@
 use std::cmp::Reverse;
-use std::ops::Range;
 
 use image::RgbaImage;
 
@@ -97,30 +96,16 @@ pub fn detect(
     }
 
     let (width, height) = baseline.dimensions();
-    let (w, h) = (width as usize, height as usize);
-
-    let mask = changed_mask(baseline, current, options.threshold);
-    let joined = dilate(&mask, w, h, options.dilation as usize);
-    let mut regions = merge(components(&mask, &joined, w), options.merge_distance);
-    regions.retain(|region| region.changed_pixels >= options.min_changed_pixels);
-
-    // Merged boxes are disjoint, so their areas sum to the covered area.
-    let covered: u64 = regions.iter().map(|region| region.bounds.area()).sum();
-    let coverage = covered as f64 / (f64::from(width) * f64::from(height));
-
-    if coverage > options.max_coverage {
-        regions.clear();
+    let row_bytes = width as usize * 4;
+    let mut detector = StreamingDetector::new(width, height, *options);
+    for (base_row, curr_row) in baseline
+        .as_raw()
+        .chunks_exact(row_bytes)
+        .zip(current.as_raw().chunks_exact(row_bytes))
+    {
+        detector.add_row(base_row, 4, curr_row, 4);
     }
-    regions.sort_by_key(|region| {
-        (
-            Reverse(region.changed_pixels),
-            region.bounds.y0,
-            region.bounds.x0,
-        )
-    });
-    regions.truncate(options.max_regions);
-
-    Ok(Detection { coverage, regions })
+    Ok(detector.finish())
 }
 
 /// Largest per-channel difference within `bounds`, so callers can tell a
@@ -140,138 +125,544 @@ pub fn max_delta(baseline: &RgbaImage, current: &RgbaImage, bounds: &Rect) -> u8
         .unwrap_or(0)
 }
 
-fn changed_mask(baseline: &RgbaImage, current: &RgbaImage, threshold: u8) -> Vec<bool> {
-    let (baseline, _) = baseline.as_raw().as_chunks::<4>();
-    let (current, _) = current.as_raw().as_chunks::<4>();
-    baseline
-        .iter()
-        .zip(current)
-        .map(|(a, b)| a.iter().zip(b).any(|(x, y)| x.abs_diff(*y) > threshold))
-        .collect()
-}
-
-/// Square dilation of radius `r` as two separable sliding-window passes, so
-/// cost does not grow with `r`.
-fn dilate(mask: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
-    if r == 0 {
-        return mask.to_vec();
-    }
-
-    let mut horizontal = vec![false; w * h];
-    for (row, out) in mask.chunks_exact(w).zip(horizontal.chunks_exact_mut(w)) {
-        let mut count: u32 = row[..r.min(w)].iter().map(|&set| u32::from(set)).sum();
-        for (x, cell) in out.iter_mut().enumerate() {
-            if let Some(&entering) = row.get(x + r) {
-                count += u32::from(entering);
-            }
-            if let Some(leaving) = x.checked_sub(r + 1) {
-                count -= u32::from(row[leaving]);
-            }
-            *cell = count > 0;
-        }
-    }
-
-    let row = |y: usize| &horizontal[y * w..(y + 1) * w];
-    let shift = |counts: &mut [u32], row: &[bool], entering: bool| {
-        for (count, &set) in counts.iter_mut().zip(row) {
-            if entering {
-                *count += u32::from(set);
-            } else {
-                *count -= u32::from(set);
-            }
-        }
-    };
-
-    let mut out = vec![false; w * h];
-    let mut counts = vec![0u32; w];
-    for y in 0..r.min(h) {
-        shift(&mut counts, row(y), true);
-    }
-    for (y, out_row) in out.chunks_exact_mut(w).enumerate() {
-        if y + r < h {
-            shift(&mut counts, row(y + r), true);
-        }
-        if let Some(leaving) = y.checked_sub(r + 1) {
-            shift(&mut counts, row(leaving), false);
-        }
-        for (cell, &count) in out_row.iter_mut().zip(&counts) {
-            *cell = count > 0;
-        }
-    }
-    out
-}
-
-/// A horizontal run of `joined` pixels, with the changed pixels inside it.
+/// A horizontal run of `joined` pixels on a single row.
+#[derive(Clone, Copy)]
 struct Run {
-    xs: Range<usize>,
-    changed: Option<Region>,
+    x0: u32,
+    x1: u32,
+    id: usize,
 }
 
-/// 8-connected components of `joined`, labelled over runs rather than pixels.
-/// Bounds and counts come from `mask` only, so dilation joins changes without
-/// inflating their extent.
-fn components(mask: &[bool], joined: &[bool], w: usize) -> Vec<Region> {
-    let mut runs: Vec<Run> = Vec::new();
-    let mut parent: Vec<usize> = Vec::new();
-    let mut previous_row = 0..0;
+/// Row-by-row streaming region detector using bitpacked (`u64`) sliding windows.
+///
+/// Uses `O(r * width / 8)` working memory instead of three full-image `Vec<bool>`
+/// buffers, while producing identical connected components and bounds.
+pub struct StreamingDetector {
+    width: u32,
+    height: u32,
+    options: Options,
+    r: usize,
+    last_word_mask: u64,
 
-    for (y, (row, changed_row)) in joined.chunks_exact(w).zip(mask.chunks_exact(w)).enumerate() {
-        let row_start = runs.len();
+    // Ring buffers for streaming separable dilation:
+    // - `mask_ring` holds `r + 1` rows of raw changed-pixel bitsets
+    // - `horiz_ring` holds `2*r + 1` rows of horizontally-dilated bitsets
+    mask_ring: Vec<Vec<u64>>,
+    mask_nonempty: Vec<bool>,
+    horiz_ring: Vec<Vec<u64>>,
+    horiz_nonempty: Vec<bool>,
+    /// Scratch buffer for multi-pass horizontal bit-dilation.
+    scratch: Vec<u64>,
+    /// Reusable buffer for the current output row's vertically-dilated bitset.
+    joined_row: Vec<u64>,
+    /// Column counts used only when `r > 16` so vertical dilation stays O(w).
+    col_counts: Vec<u32>,
+    active_horiz: usize,
 
-        let mut x = 0;
-        while let Some(offset) = row[x..].iter().position(|&set| set) {
-            let x0 = x + offset;
-            let x1 = row[x0..]
-                .iter()
-                .position(|&set| !set)
-                .map_or(w, |len| x0 + len);
-            parent.push(runs.len());
-            runs.push(Run {
-                xs: x0..x1,
-                changed: changed_in(&changed_row[x0..x1], x0, y),
+    in_y: usize,
+    out_y: usize,
+
+    // Run-based 8-connected components state (only previous and current rows of runs).
+    prev_runs: Vec<Run>,
+    curr_runs: Vec<Run>,
+    parent: Vec<usize>,
+    comp_regions: Vec<Option<Region>>,
+}
+
+impl StreamingDetector {
+    pub fn new(width: u32, height: u32, options: Options) -> Self {
+        let w = width as usize;
+        let h = height as usize;
+        let r = (options.dilation as usize).min(w.max(h));
+        let words = w.div_ceil(64);
+        let rem = w % 64;
+        let last_word_mask = if rem == 0 { !0u64 } else { (1u64 << rem) - 1 };
+
+        let mask_slots = r + 1;
+        let horiz_slots = 2 * r + 1;
+
+        StreamingDetector {
+            width,
+            height,
+            options,
+            r,
+            last_word_mask,
+            mask_ring: (0..mask_slots).map(|_| vec![0u64; words]).collect(),
+            mask_nonempty: vec![false; mask_slots],
+            horiz_ring: (0..horiz_slots).map(|_| vec![0u64; words]).collect(),
+            horiz_nonempty: vec![false; horiz_slots],
+            scratch: vec![0u64; words],
+            joined_row: vec![0u64; words],
+            col_counts: if r > 16 { vec![0u32; w] } else { Vec::new() },
+            active_horiz: 0,
+            in_y: 0,
+            out_y: 0,
+            prev_runs: Vec::new(),
+            curr_runs: Vec::new(),
+            parent: Vec::new(),
+            comp_regions: Vec::new(),
+        }
+    }
+
+    /// Feed row `in_y` from `baseline` and `current`.
+    /// `samples`: 1 = Gray, 2 = GrayAlpha, 3 = RGB, 4 = RGBA.
+    pub fn add_row(
+        &mut self,
+        base_row: &[u8],
+        base_samples: usize,
+        curr_row: &[u8],
+        curr_samples: usize,
+    ) {
+        let y = self.in_y;
+        let mask_slot = y % (self.r + 1);
+        let horiz_slot = y % (2 * self.r + 1);
+
+        // If `horiz_slot` is being overwritten, it is leaving the vertical window.
+        if y >= 2 * self.r + 1 && self.horiz_nonempty[horiz_slot] {
+            self.active_horiz -= 1;
+            if self.r > 16 {
+                sub_bits_from_counts(&self.horiz_ring[horiz_slot], &mut self.col_counts);
+            }
+        }
+
+        let any_changed = fill_changed_bits(
+            base_row,
+            base_samples,
+            curr_row,
+            curr_samples,
+            self.options.threshold,
+            &mut self.mask_ring[mask_slot],
+        );
+        self.mask_nonempty[mask_slot] = any_changed;
+
+        if any_changed {
+            dilate_horiz_bits(
+                &self.mask_ring[mask_slot],
+                &mut self.horiz_ring[horiz_slot],
+                &mut self.scratch,
+                self.width as usize,
+                self.r,
+                self.last_word_mask,
+            );
+            self.horiz_nonempty[horiz_slot] = true;
+            self.active_horiz += 1;
+            if self.r > 16 {
+                add_bits_to_counts(&self.horiz_ring[horiz_slot], &mut self.col_counts);
+            }
+        } else {
+            self.horiz_nonempty[horiz_slot] = false;
+        }
+
+        self.in_y = y + 1;
+
+        // Once we have `r` rows ahead of `out_y`, we can emit `out_y`.
+        if y >= self.r {
+            self.emit_row();
+        }
+    }
+
+    /// Flush remaining buffered rows and return the final detection result.
+    pub fn finish(mut self) -> Detection {
+        let h = self.height as usize;
+        while self.out_y < h {
+            // Remove the row leaving the top of the vertical window (if any).
+            if let Some(leaving) = self.out_y.checked_sub(self.r + 1) {
+                let slot = leaving % (2 * self.r + 1);
+                if self.horiz_nonempty[slot] {
+                    self.active_horiz -= 1;
+                    self.horiz_nonempty[slot] = false;
+                    if self.r > 16 {
+                        sub_bits_from_counts(&self.horiz_ring[slot], &mut self.col_counts);
+                    }
+                }
+            }
+            self.emit_row();
+        }
+
+        let mut regions: Vec<Region> = Vec::new();
+        // Aggregate all component regions into their DSU roots.
+        let n = self.parent.len();
+        for i in 0..n {
+            if let Some(reg) = self.comp_regions[i].take() {
+                let root = find(&mut self.parent, i);
+                match &mut self.comp_regions[root] {
+                    Some(existing) => existing.absorb(reg),
+                    slot => *slot = Some(reg),
+                }
+            }
+        }
+        for reg in self.comp_regions.into_iter().flatten() {
+            regions.push(reg);
+        }
+
+        let mut regions = merge(regions, self.options.merge_distance);
+        regions.retain(|region| region.changed_pixels >= self.options.min_changed_pixels);
+
+        // Merged boxes are disjoint, so their areas sum to the covered area.
+        let covered: u64 = regions.iter().map(|region| region.bounds.area()).sum();
+        let coverage = if self.width == 0 || self.height == 0 {
+            0.0
+        } else {
+            covered as f64 / (f64::from(self.width) * f64::from(self.height))
+        };
+
+        if coverage > self.options.max_coverage {
+            regions.clear();
+        }
+        regions.sort_by_key(|region| {
+            (
+                Reverse(region.changed_pixels),
+                region.bounds.y0,
+                region.bounds.x0,
+            )
+        });
+        regions.truncate(self.options.max_regions);
+
+        Detection { coverage, regions }
+    }
+
+    fn emit_row(&mut self) {
+        let y = self.out_y;
+        self.out_y += 1;
+
+        if self.active_horiz == 0 {
+            self.prev_runs.clear();
+            return;
+        }
+
+        // Build `joined_row` by vertically ORing the active window.
+        if self.r <= 16 {
+            self.joined_row.fill(0);
+            let y_lo = y.saturating_sub(self.r);
+            let y_hi = (y + self.r).min(self.in_y.saturating_sub(1));
+            let ring_len = 2 * self.r + 1;
+            for wy in y_lo..=y_hi {
+                let slot = wy % ring_len;
+                if self.horiz_nonempty[slot] {
+                    for (dst, &src) in self.joined_row.iter_mut().zip(&self.horiz_ring[slot]) {
+                        *dst |= src;
+                    }
+                }
+            }
+        } else {
+            self.joined_row.fill(0);
+            for (x, &cnt) in self.col_counts.iter().enumerate() {
+                if cnt > 0 {
+                    self.joined_row[x >> 6] |= 1u64 << (x & 63);
+                }
+            }
+        }
+
+        let mask_slot = y % (self.r + 1);
+        let mask_has_bits = self.mask_nonempty[mask_slot];
+        let mask_bits = &self.mask_ring[mask_slot];
+
+        // Extract horizontal runs of 1-bits from `joined_row` using hardware ctz.
+        self.curr_runs.clear();
+        let w = self.width as usize;
+        let mut x = 0usize;
+        while let Some(x0) = next_one_bit(&self.joined_row, x, w) {
+            let x1 = next_zero_bit(&self.joined_row, x0, w);
+            let id = self.parent.len();
+            self.parent.push(id);
+            let changed = if mask_has_bits {
+                changed_in_bits(mask_bits, x0, x1, y as u32)
+            } else {
+                None
+            };
+            self.comp_regions.push(changed);
+            self.curr_runs.push(Run {
+                x0: x0 as u32,
+                x1: x1 as u32,
+                id,
             });
             x = x1;
         }
 
-        let mut above = previous_row.start;
-        for current in row_start..runs.len() {
-            let xs = runs[current].xs.clone();
-            while above < previous_row.end && runs[above].xs.end < xs.start {
+        // Union touching runs with the previous row (8-connected).
+        let mut above = 0usize;
+        let prev_len = self.prev_runs.len();
+        for run in &self.curr_runs {
+            while above < prev_len && self.prev_runs[above].x1 < run.x0 {
                 above += 1;
             }
             let mut touching = above;
-            while touching < previous_row.end && runs[touching].xs.start <= xs.end {
-                union(&mut parent, touching, current);
+            while touching < prev_len && self.prev_runs[touching].x0 <= run.x1 {
+                union(&mut self.parent, self.prev_runs[touching].id, run.id);
                 touching += 1;
             }
         }
 
-        previous_row = row_start..runs.len();
+        std::mem::swap(&mut self.prev_runs, &mut self.curr_runs);
+    }
+}
+
+/// Fill `out` with 1-bits where pixels in `base_row` and `curr_row` differ by more
+/// than `threshold` on any channel. Returns `true` if any bit was set.
+fn fill_changed_bits(
+    base_row: &[u8],
+    base_samples: usize,
+    curr_row: &[u8],
+    curr_samples: usize,
+    threshold: u8,
+    out: &mut [u64],
+) -> bool {
+    // Fast path: identical raw rows have zero changed pixels.
+    if base_samples == curr_samples && base_row == curr_row {
+        return false;
     }
 
-    let mut by_root: Vec<Option<Region>> = vec![None; runs.len()];
-    for (index, run) in runs.iter().enumerate() {
-        if let Some(region) = run.changed {
-            match &mut by_root[find(&mut parent, index)] {
-                Some(existing) => existing.absorb(region),
-                slot => *slot = Some(region),
+    out.fill(0);
+    let mut any = false;
+
+    match (base_samples, curr_samples) {
+        (4, 4) => {
+            let (b_px, _) = base_row.as_chunks::<4>();
+            let (c_px, _) = curr_row.as_chunks::<4>();
+            for (word_idx, (bw, cw)) in b_px.chunks(64).zip(c_px.chunks(64)).enumerate() {
+                if bw == cw {
+                    continue;
+                }
+                let mut bits = 0u64;
+                for (bit, (a, b)) in bw.iter().zip(cw).enumerate() {
+                    if a != b
+                        && (a[0].abs_diff(b[0]) > threshold
+                            || a[1].abs_diff(b[1]) > threshold
+                            || a[2].abs_diff(b[2]) > threshold
+                            || a[3].abs_diff(b[3]) > threshold)
+                    {
+                        bits |= 1u64 << bit;
+                    }
+                }
+                if bits != 0 {
+                    out[word_idx] = bits;
+                    any = true;
+                }
+            }
+        }
+        (3, 3) => {
+            let (b_px, _) = base_row.as_chunks::<3>();
+            let (c_px, _) = curr_row.as_chunks::<3>();
+            for (word_idx, (bw, cw)) in b_px.chunks(64).zip(c_px.chunks(64)).enumerate() {
+                if bw == cw {
+                    continue;
+                }
+                let mut bits = 0u64;
+                for (bit, (a, b)) in bw.iter().zip(cw).enumerate() {
+                    if a != b
+                        && (a[0].abs_diff(b[0]) > threshold
+                            || a[1].abs_diff(b[1]) > threshold
+                            || a[2].abs_diff(b[2]) > threshold)
+                    {
+                        bits |= 1u64 << bit;
+                    }
+                }
+                if bits != 0 {
+                    out[word_idx] = bits;
+                    any = true;
+                }
+            }
+        }
+        _ => {
+            let pixels = base_row
+                .chunks_exact(base_samples)
+                .zip(curr_row.chunks_exact(curr_samples));
+            for (x, (a, b)) in pixels.enumerate() {
+                let pa = pixel_rgba(a, base_samples);
+                let pb = pixel_rgba(b, curr_samples);
+                if pa[0].abs_diff(pb[0]) > threshold
+                    || pa[1].abs_diff(pb[1]) > threshold
+                    || pa[2].abs_diff(pb[2]) > threshold
+                    || pa[3].abs_diff(pb[3]) > threshold
+                {
+                    out[x >> 6] |= 1u64 << (x & 63);
+                    any = true;
+                }
             }
         }
     }
-    by_root.into_iter().flatten().collect()
+
+    any
 }
 
-fn changed_in(changed: &[bool], x0: usize, y: usize) -> Option<Region> {
-    let first = changed.iter().position(|&set| set)?;
-    let last = changed.iter().rposition(|&set| set)?;
+#[inline]
+fn pixel_rgba(px: &[u8], samples: usize) -> [u8; 4] {
+    match samples {
+        1 => [px[0], px[0], px[0], 255],
+        2 => [px[0], px[0], px[0], px[1]],
+        3 => [px[0], px[1], px[2], 255],
+        _ => [px[0], px[1], px[2], px[3]],
+    }
+}
+
+/// Horizontal bitset dilation by radius `r` using O(log r) shift-OR doubling passes.
+fn dilate_horiz_bits(
+    src: &[u64],
+    dst: &mut [u64],
+    scratch: &mut [u64],
+    w: usize,
+    r: usize,
+    last_word_mask: u64,
+) {
+    let words = src.len();
+    if words == 0 {
+        return;
+    }
+    if r == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let r = r.min(w);
+
+    // Build steps: cur_r grows as 0 -> 1 -> 4 -> 13 -> ... (each step <= 2*cur_r + 1 and <= 63).
+    let mut cur_r = 0usize;
+    let mut first = true;
+    let mut in_dst = false;
+
+    while cur_r < r {
+        let step = (r - cur_r).min(2 * cur_r + 1).min(63);
+        let inv = 64 - step;
+        let (input, output): (&[u64], &mut [u64]) = if first {
+            first = false;
+            in_dst = true;
+            (src, dst)
+        } else if in_dst {
+            in_dst = false;
+            (&*dst, scratch)
+        } else {
+            in_dst = true;
+            (&*scratch, dst)
+        };
+
+        let mut prev = 0u64;
+        for i in 0..words {
+            let cur = input[i];
+            let next = if i + 1 < words { input[i + 1] } else { 0 };
+            output[i] = cur | (cur << step) | (prev >> inv) | (cur >> step) | (next << inv);
+            prev = cur;
+        }
+        output[words - 1] &= last_word_mask;
+        cur_r += step;
+    }
+
+    if !in_dst {
+        dst.copy_from_slice(scratch);
+    }
+}
+
+fn add_bits_to_counts(bits: &[u64], counts: &mut [u32]) {
+    for (wi, &word) in bits.iter().enumerate() {
+        let mut w = word;
+        let base = wi * 64;
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            counts[base + tz] += 1;
+            w &= w - 1;
+        }
+    }
+}
+
+fn sub_bits_from_counts(bits: &[u64], counts: &mut [u32]) {
+    for (wi, &word) in bits.iter().enumerate() {
+        let mut w = word;
+        let base = wi * 64;
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            counts[base + tz] -= 1;
+            w &= w - 1;
+        }
+    }
+}
+
+#[inline]
+fn next_one_bit(bits: &[u64], start: usize, limit: usize) -> Option<usize> {
+    if start >= limit {
+        return None;
+    }
+    let mut wi = start >> 6;
+    let bit = start & 63;
+    let mut word = bits[wi] & (!0u64 << bit);
+    loop {
+        if word != 0 {
+            let pos = (wi << 6) + word.trailing_zeros() as usize;
+            return (pos < limit).then_some(pos);
+        }
+        wi += 1;
+        if wi >= bits.len() {
+            return None;
+        }
+        word = bits[wi];
+    }
+}
+
+#[inline]
+fn next_zero_bit(bits: &[u64], start: usize, limit: usize) -> usize {
+    if start >= limit {
+        return limit;
+    }
+    let mut wi = start >> 6;
+    let bit = start & 63;
+    let mut inv = (!bits[wi]) & (!0u64 << bit);
+    loop {
+        if inv != 0 {
+            let pos = (wi << 6) + inv.trailing_zeros() as usize;
+            return pos.min(limit);
+        }
+        wi += 1;
+        if wi >= bits.len() {
+            return limit;
+        }
+        inv = !bits[wi];
+    }
+}
+
+fn changed_in_bits(mask: &[u64], x0: usize, x1: usize, y: u32) -> Option<Region> {
+    let w0 = x0 >> 6;
+    let w1 = (x1 - 1) >> 6;
+    let lo_mask = !0u64 << (x0 & 63);
+    let hi_shift = 64 - (((x1 - 1) & 63) + 1);
+    let hi_mask = !0u64 >> hi_shift;
+
+    let mut first: Option<usize> = None;
+    let mut last: usize = 0;
+    let mut count: u64 = 0;
+
+    if w0 == w1 {
+        let word = mask[w0] & lo_mask & hi_mask;
+        if word == 0 {
+            return None;
+        }
+        first = Some((w0 << 6) + word.trailing_zeros() as usize);
+        last = (w0 << 6) + 63 - word.leading_zeros() as usize;
+        count = u64::from(word.count_ones());
+    } else {
+        for wi in w0..=w1 {
+            let mut word = mask[wi];
+            if wi == w0 {
+                word &= lo_mask;
+            }
+            if wi == w1 {
+                word &= hi_mask;
+            }
+            if word != 0 {
+                if first.is_none() {
+                    first = Some((wi << 6) + word.trailing_zeros() as usize);
+                }
+                last = (wi << 6) + 63 - word.leading_zeros() as usize;
+                count += u64::from(word.count_ones());
+            }
+        }
+    }
+
+    let first = first?;
     Some(Region {
         bounds: Rect {
-            x0: (x0 + first) as u32,
-            y0: y as u32,
-            x1: (x0 + last + 1) as u32,
-            y1: y as u32 + 1,
+            x0: first as u32,
+            y0: y,
+            x1: (last + 1) as u32,
+            y1: y + 1,
         },
-        changed_pixels: changed.iter().filter(|&&set| set).count() as u64,
+        changed_pixels: count,
     })
 }
 
@@ -547,26 +938,55 @@ mod tests {
 
     #[test]
     fn dilation_extends_by_radius_only() {
-        let mut mask = vec![false; 7 * 7];
-        mask[3 * 7 + 3] = true;
-        let dilated = dilate(&mask, 7, 7, 1);
-        let set: Vec<(usize, usize)> = (0..49)
-            .filter(|&i| dilated[i])
-            .map(|i| (i % 7, i / 7))
-            .collect();
-        assert_eq!(
-            set,
-            vec![
-                (2, 2),
-                (3, 2),
-                (4, 2),
-                (2, 3),
-                (3, 3),
-                (4, 3),
-                (2, 4),
-                (3, 4),
-                (4, 4)
-            ]
+        let mut src = vec![0u64; 1];
+        let mut dst = vec![0u64; 1];
+        let mut scratch = vec![0u64; 1];
+        src[0] = 1u64 << 3;
+        dilate_horiz_bits(&src, &mut dst, &mut scratch, 7, 1, (1u64 << 7) - 1);
+        assert_eq!(dst[0], (1 << 2) | (1 << 3) | (1 << 4));
+
+        // Verify 2D dilation radius via StreamingDetector on a 7x7 image with 1 changed pixel
+        // and another pixel just inside vs just outside 2*r + 1 = 3 distance.
+        let mut base = blank(7, 7);
+        let mut curr = base.clone();
+        curr.put_pixel(3, 3, Rgba(BLACK));
+        curr.put_pixel(6, 3, Rgba(BLACK)); // gap of 2 pixels -> joined at dilation=1 (each expands by 1 -> 4 and 5 touch!)
+        let opts = Options {
+            dilation: 1,
+            merge_distance: 0,
+            ..OPTIONS
+        };
+        assert_eq!(detect(&base, &curr, &opts).unwrap().regions.len(), 1);
+
+        base = blank(10, 10);
+        curr = base.clone();
+        curr.put_pixel(2, 2, Rgba(BLACK));
+        curr.put_pixel(6, 2, Rgba(BLACK)); // gap of 3 pixels -> NOT joined at dilation=1 (3 and 5 don't touch)
+        assert_eq!(detect(&base, &curr, &opts).unwrap().regions.len(), 2);
+    }
+
+    #[test]
+    fn streaming_detector_handles_word_boundaries_and_large_dilation() {
+        // Test across 64-bit word boundaries (width = 130) and large dilation (r = 20 > 16).
+        let (baseline, current) = painted(
+            130,
+            80,
+            &[
+                rect(62, 10, 66, 14), // straddles 64-bit boundary
+                rect(127, 5, 130, 8), // touches right edge
+                rect(0, 75, 3, 80),   // touches left & bottom edges
+            ],
         );
+        for dilation in [0u32, 1, 2, 3, 4, 20] {
+            let opts = Options {
+                dilation,
+                merge_distance: 0,
+                max_coverage: 1.0,
+                ..OPTIONS
+            };
+            let det = detect(&baseline, &current, &opts).unwrap();
+            let total_changed: u64 = det.regions.iter().map(|r| r.changed_pixels).sum();
+            assert_eq!(total_changed, 16 + 9 + 15);
+        }
     }
 }
