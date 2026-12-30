@@ -5,7 +5,7 @@ mod regions;
 mod shift;
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{imageops, DynamicImage, ImageEncoder, RgbaImage};
+use image::{imageops, ColorType, DynamicImage, ImageEncoder, RgbaImage};
 use rustler::types::atom::{self, Atom};
 use rustler::{Binary, Encoder, Env, NewBinary, NifMap, NifResult, Term};
 use std::path::Path;
@@ -131,20 +131,25 @@ fn reply<'a>(env: Env<'a>, result: Result<impl Encoder, Atom>) -> NifResult<Term
 }
 
 /// Encode speed matters more than size: output is built per request.
-fn encode_png<'a>(env: Env<'a>, image: &DynamicImage) -> Result<Binary<'a>, Atom> {
+fn encode_png_raw<'a>(
+    env: Env<'a>,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+) -> Result<Binary<'a>, Atom> {
     let mut bytes = Vec::new();
-    PngEncoder::new_with_quality(&mut bytes, CompressionType::Fast, FilterType::Adaptive)
-        .write_image(
-            image.as_bytes(),
-            image.width(),
-            image.height(),
-            image.color().into(),
-        )
+    PngEncoder::new_with_quality(&mut bytes, CompressionType::Fast, FilterType::Sub)
+        .write_image(pixels, width, height, color.into())
         .map_err(|_| encode_error())?;
 
     let mut binary = NewBinary::new(env, bytes.len());
     binary.as_mut_slice().copy_from_slice(&bytes);
     Ok(binary.into())
+}
+
+fn encode_png<'a>(env: Env<'a>, image: &DynamicImage) -> Result<Binary<'a>, Atom> {
+    encode_png_raw(env, image.as_bytes(), image.width(), image.height(), image.color())
 }
 
 fn crop(image: &RgbaImage, bounds: &regions::Rect) -> DynamicImage {
@@ -162,12 +167,237 @@ fn region_crops_nif<'a>(
     reply(env, region_crops(env, &baseline, &current, &options))
 }
 
+fn copy_row_span(src: &[u8], src_samples: usize, dst: &mut [u8], dst_channels: usize, x0: usize, x1: usize) {
+    if src_samples == dst_channels {
+        dst.copy_from_slice(&src[x0 * src_samples..x1 * src_samples]);
+        return;
+    }
+    let count = x1 - x0;
+    for i in 0..count {
+        let s = &src[(x0 + i) * src_samples..];
+        let d = &mut dst[i * dst_channels..(i + 1) * dst_channels];
+        match (src_samples, dst_channels) {
+            (1, 3) => {
+                d[0] = s[0];
+                d[1] = s[0];
+                d[2] = s[0];
+            }
+            (1, 4) => {
+                d[0] = s[0];
+                d[1] = s[0];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+            (2, 4) => {
+                d[0] = s[0];
+                d[1] = s[0];
+                d[2] = s[0];
+                d[3] = s[1];
+            }
+            (3, 4) => {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn row_span_max_delta(
+    base_row: &[u8],
+    base_samples: usize,
+    curr_row: &[u8],
+    curr_samples: usize,
+    x0: usize,
+    x1: usize,
+) -> u8 {
+    if base_samples == curr_samples {
+        let b = &base_row[x0 * base_samples..x1 * base_samples];
+        let c = &curr_row[x0 * curr_samples..x1 * curr_samples];
+        return b.iter().zip(c).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+    }
+    let mut best = 0u8;
+    for x in x0..x1 {
+        let b = &base_row[x * base_samples..];
+        let c = &curr_row[x * curr_samples..];
+        let pb = match base_samples {
+            1 => [b[0], b[0], b[0], 255],
+            2 => [b[0], b[0], b[0], b[1]],
+            3 => [b[0], b[1], b[2], 255],
+            _ => [b[0], b[1], b[2], b[3]],
+        };
+        let pc = match curr_samples {
+            1 => [c[0], c[0], c[0], 255],
+            2 => [c[0], c[0], c[0], c[1]],
+            3 => [c[0], c[1], c[2], 255],
+            _ => [c[0], c[1], c[2], c[3]],
+        };
+        for ch in 0..4 {
+            best = best.max(pb[ch].abs_diff(pc[ch]));
+        }
+    }
+    best
+}
+
 fn region_crops<'a>(
     env: Env<'a>,
     baseline: &[u8],
     current: &[u8],
     options: &RegionOptions,
 ) -> Result<Regions<'a>, Atom> {
+    let base_dims = decode::dimensions(baseline)?;
+    let curr_dims = decode::dimensions(current)?;
+    if base_dims != curr_dims {
+        return Err(dimension_mismatch());
+    }
+    if baseline == current {
+        decode::validate_png(baseline)?;
+        return Ok(Regions {
+            coverage: 0.0,
+            regions: Vec::new(),
+        });
+    }
+
+    // Streaming path: avoids allocating two full decoded RGBA images (~46+ MB on tall pages).
+    if let (Some(mut b_rows), Some(mut c_rows)) =
+        (decode::PngRows::open(baseline)?, decode::PngRows::open(current)?)
+    {
+        let (width, height) = b_rows.dimensions();
+        if (width, height) != c_rows.dimensions() {
+            return Err(dimension_mismatch());
+        }
+        let b_samples = b_rows.samples;
+        let c_samples = c_rows.samples;
+
+        let mut detector = regions::StreamingDetector::new(width, height, options.into());
+        for _ in 0..height {
+            let br = b_rows.next_row()?.ok_or_else(decode_error)?;
+            let cr = c_rows.next_row()?.ok_or_else(decode_error)?;
+            detector.add_row(br, b_samples, cr, c_samples);
+        }
+        b_rows.finish()?;
+        c_rows.finish()?;
+        let detection = detector.finish();
+
+        if detection.regions.is_empty() {
+            return Ok(Regions {
+                coverage: detection.coverage,
+                regions: Vec::new(),
+            });
+        }
+
+        // Pass 2: extract only the small crop buffers (stopping at `max_y1`).
+        let has_alpha = b_samples == 2 || b_samples == 4 || c_samples == 2 || c_samples == 4;
+        let out_channels = if has_alpha { 4 } else { 3 };
+        let color_type = if has_alpha { ColorType::Rgba8 } else { ColorType::Rgb8 };
+
+        struct PendingCrop {
+            raw_bounds: regions::Rect,
+            padded: regions::Rect,
+            changed_pixels: u64,
+            max_delta: u8,
+            base_buf: Vec<u8>,
+            curr_buf: Vec<u8>,
+        }
+
+        let mut max_y1 = 0u32;
+        let mut pending: Vec<PendingCrop> = detection
+            .regions
+            .iter()
+            .map(|r| {
+                let padded = r.bounds.padded(options.padding, width, height);
+                max_y1 = max_y1.max(padded.y1);
+                let bytes = padded.width() as usize * padded.height() as usize * out_channels;
+                PendingCrop {
+                    raw_bounds: r.bounds,
+                    padded,
+                    changed_pixels: r.changed_pixels,
+                    max_delta: 0,
+                    base_buf: vec![0u8; bytes],
+                    curr_buf: vec![0u8; bytes],
+                }
+            })
+            .collect();
+
+        let mut b_rows = decode::PngRows::open(baseline)?.ok_or_else(decode_error)?;
+        let mut c_rows = decode::PngRows::open(current)?.ok_or_else(decode_error)?;
+        for y in 0..max_y1 {
+            let br = b_rows.next_row()?.ok_or_else(decode_error)?;
+            let cr = c_rows.next_row()?.ok_or_else(decode_error)?;
+            for item in &mut pending {
+                if y >= item.padded.y0 && y < item.padded.y1 {
+                    let row_w = item.padded.width() as usize * out_channels;
+                    let dst_off = (y - item.padded.y0) as usize * row_w;
+                    let x0 = item.padded.x0 as usize;
+                    let x1 = item.padded.x1 as usize;
+                    copy_row_span(
+                        br,
+                        b_samples,
+                        &mut item.base_buf[dst_off..dst_off + row_w],
+                        out_channels,
+                        x0,
+                        x1,
+                    );
+                    copy_row_span(
+                        cr,
+                        c_samples,
+                        &mut item.curr_buf[dst_off..dst_off + row_w],
+                        out_channels,
+                        x0,
+                        x1,
+                    );
+                }
+                if y >= item.raw_bounds.y0 && y < item.raw_bounds.y1 {
+                    let d = row_span_max_delta(
+                        br,
+                        b_samples,
+                        cr,
+                        c_samples,
+                        item.raw_bounds.x0 as usize,
+                        item.raw_bounds.x1 as usize,
+                    );
+                    item.max_delta = item.max_delta.max(d);
+                }
+            }
+        }
+
+        let regions = pending
+            .into_iter()
+            .map(|item| {
+                let w = item.padded.width();
+                let h = item.padded.height();
+                let scale = fit::enlarge_factor(w, h, options.enlarge_below, options.enlarge_to);
+                let encode_buf = |buf: &[u8]| -> Result<Binary<'a>, Atom> {
+                    if scale == 1 {
+                        encode_png_raw(env, buf, w, h, color_type)
+                    } else {
+                        let enlarged = fit::enlarge_raw(buf, w, h, out_channels, scale);
+                        encode_png_raw(env, &enlarged, w * scale, h * scale, color_type)
+                    }
+                };
+                Ok(Crop {
+                    x: item.padded.x0,
+                    y: item.padded.y0,
+                    width: w,
+                    height: h,
+                    changed_pixels: item.changed_pixels,
+                    max_delta: item.max_delta,
+                    scale,
+                    baseline_png: encode_buf(&item.base_buf)?,
+                    current_png: encode_buf(&item.curr_buf)?,
+                })
+            })
+            .collect::<Result<_, Atom>>()?;
+
+        return Ok(Regions {
+            coverage: detection.coverage,
+            regions,
+        });
+    }
+
+    // Fallback for 16-bit / interlaced PNGs.
     let baseline = decode::rgba(baseline)?;
     let current = decode::rgba(current)?;
     let detection = regions::detect(&baseline, &current, &options.into())?;
@@ -263,9 +493,33 @@ fn detect_shift(
     current: &[u8],
     options: &ShiftOptions,
 ) -> Result<Option<ShiftResult>, Atom> {
-    let baseline = decode::rgba(baseline)?;
-    let current = decode::rgba(current)?;
-    let found = shift::detect(&baseline, &current, &options.into())?;
+    let base_dims = decode::dimensions(baseline)?;
+    let curr_dims = decode::dimensions(current)?;
+    if base_dims != curr_dims {
+        return Err(dimension_mismatch());
+    }
+    if baseline == current {
+        decode::validate_png(baseline)?;
+        return Ok(None);
+    }
+    if options.max_shift == 0 {
+        decode::validate_png(baseline)?;
+        decode::validate_png(current)?;
+        return Ok(None);
+    }
+
+    let opts: shift::Options = options.into();
+    let found = match (decode::png(baseline)?, decode::png(current)?) {
+        (DynamicImage::ImageRgb8(b), DynamicImage::ImageRgb8(c)) => {
+            if b.dimensions() != c.dimensions() {
+                return Err(dimension_mismatch());
+            }
+            let (w, h) = b.dimensions();
+            shift::detect_raw(b.as_raw(), c.as_raw(), w, h, 3, &opts)
+        }
+        (b, c) => shift::detect(&b.into_rgba8(), &c.into_rgba8(), &opts)?,
+    };
+
     Ok(found.map(|s| ShiftResult {
         dx: s.dx,
         dy: s.dy,
@@ -283,7 +537,14 @@ fn fit<'a>(env: Env<'a>, png: Binary<'a>, max_edge: u32) -> Result<Binary<'a>, A
     let (width, height) = decode::dimensions(&png)?;
     match fit::target_size(width, height, max_edge) {
         None => Ok(png),
-        Some(size) => encode_png(env, &fit::resize(&decode::png(&png)?, size)),
+        Some(size) => {
+            if let Some(bytes) = fit::resize_png_streaming(&png, size)? {
+                let mut binary = NewBinary::new(env, bytes.len());
+                binary.as_mut_slice().copy_from_slice(&bytes);
+                return Ok(binary.into());
+            }
+            encode_png(env, &fit::resize(&decode::png(&png)?, size))
+        }
     }
 }
 

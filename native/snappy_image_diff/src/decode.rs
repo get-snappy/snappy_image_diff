@@ -39,6 +39,67 @@ pub fn rgba(bytes: &[u8]) -> Result<RgbaImage, Error> {
     png(bytes).map(DynamicImage::into_rgba8)
 }
 
+/// Streaming row-by-row PNG reader over an in-memory byte slice.
+/// Returns `None` for 16-bit, interlaced, or animated PNGs so callers can
+/// fall back to full decoding.
+pub struct PngRows<'a> {
+    reader: png::Reader<Cursor<&'a [u8]>>,
+    pub samples: usize,
+}
+
+impl<'a> PngRows<'a> {
+    pub fn open(bytes: &'a [u8]) -> Result<Option<Self>, Error> {
+        dimensions(bytes)?;
+        let mut decoder = png::Decoder::new(Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::EXPAND);
+        let reader = decoder.read_info().map_err(|_| Error::Invalid)?;
+        if reader.info().interlaced || reader.info().is_animated() {
+            return Ok(None);
+        }
+        let samples = match reader.output_color_type() {
+            (png::ColorType::Grayscale, png::BitDepth::Eight) => 1,
+            (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => 2,
+            (png::ColorType::Rgb, png::BitDepth::Eight) => 3,
+            (png::ColorType::Rgba, png::BitDepth::Eight) => 4,
+            _ => return Ok(None),
+        };
+        Ok(Some(PngRows { reader, samples }))
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.reader.info().size()
+    }
+
+    pub fn next_row(&mut self) -> Result<Option<&[u8]>, Error> {
+        let row = self.reader.next_row().map_err(|_| Error::Invalid)?;
+        Ok(row.map(|r| r.data()))
+    }
+
+    pub fn finish(&mut self) -> Result<(), Error> {
+        match self.reader.next_row().map_err(|_| Error::Invalid)? {
+            None => Ok(()),
+            Some(_) => Err(Error::Invalid),
+        }
+    }
+}
+
+/// Validate a PNG byte slice without allocating a full image buffer when possible.
+pub fn validate_png(bytes: &[u8]) -> Result<(), Error> {
+    match PngRows::open(bytes)? {
+        Some(mut rows) => {
+            let (_, height) = rows.dimensions();
+            for _ in 0..height {
+                rows.next_row()?.ok_or(Error::Invalid)?;
+            }
+            rows.finish()
+        }
+        None => {
+            png(bytes)?;
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

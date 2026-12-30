@@ -22,12 +22,26 @@ const MAX_SAMPLES: usize = 4096;
 const COARSE_STEP: i32 = 4;
 const COARSE_SAMPLES: usize = 1024;
 
+#[derive(Clone, Copy)]
+struct Sample {
+    x: i32,
+    y: i32,
+    px: [u8; 4],
+}
+
 #[inline]
-fn pixels_match(a: &[u8], b: &[u8], threshold: u8) -> bool {
+fn pixels_match_4(a: &[u8], b: &[u8], threshold: u8) -> bool {
     a[0].abs_diff(b[0]) <= threshold
         && a[1].abs_diff(b[1]) <= threshold
         && a[2].abs_diff(b[2]) <= threshold
         && a[3].abs_diff(b[3]) <= threshold
+}
+
+#[inline]
+fn pixels_match_3(a: &[u8], b: &[u8], threshold: u8) -> bool {
+    a[0].abs_diff(b[0]) <= threshold
+        && a[1].abs_diff(b[1]) <= threshold
+        && a[2].abs_diff(b[2]) <= threshold
 }
 
 /// Estimate the dominant `(dx, dy)` translation of content from `baseline` to
@@ -42,11 +56,24 @@ pub fn detect(
     if baseline.dimensions() != current.dimensions() {
         return Err(DimensionMismatch);
     }
-    if baseline.as_raw() == current.as_raw() || options.max_shift == 0 {
-        return Ok(None);
+    let (w, h) = baseline.dimensions();
+    Ok(detect_raw(baseline.as_raw(), current.as_raw(), w, h, 4, options))
+}
+
+/// Same as `detect`, operating on packed RGB (`channels == 3`) or RGBA (`channels == 4`) buffers.
+pub fn detect_raw(
+    base_raw: &[u8],
+    curr_raw: &[u8],
+    img_w: u32,
+    img_h: u32,
+    channels: usize,
+    options: &Options,
+) -> Option<Shift> {
+    debug_assert!(channels == 3 || channels == 4);
+    if base_raw == curr_raw || options.max_shift == 0 {
+        return None;
     }
 
-    let (img_w, img_h) = baseline.dimensions();
     let bounds = match options.region {
         Some(r) => Rect {
             x0: r.x0.min(img_w),
@@ -63,47 +90,153 @@ pub fn detect(
     };
 
     if bounds.x0 >= bounds.x1 || bounds.y0 >= bounds.y1 {
-        return Ok(None);
+        return None;
     }
 
     let w = img_w as usize;
     let h = img_h as usize;
-    let base_raw = baseline.as_raw();
-    let curr_raw = current.as_raw();
+    let row_stride = w * channels;
+    let x0_b = bounds.x0 as usize * channels;
+    let x1_b = bounds.x1 as usize * channels;
     let threshold = options.threshold;
 
-    // Collect changed pixel coordinates within bounds.
-    let mut changed: Vec<(i32, i32)> = Vec::new();
+    // Pass 1: count changed pixels in `bounds` without allocating a giant Vec.
+    let mut total_changed: usize = 0;
     for y in bounds.y0..bounds.y1 {
-        let row = y as usize * w * 4;
-        for x in bounds.x0..bounds.x1 {
-            let idx = row + x as usize * 4;
-            if !pixels_match(&base_raw[idx..idx + 4], &curr_raw[idx..idx + 4], threshold) {
-                changed.push((x as i32, y as i32));
+        let row = y as usize * row_stride;
+        let b_slice = &base_raw[row + x0_b..row + x1_b];
+        let c_slice = &curr_raw[row + x0_b..row + x1_b];
+        if b_slice == c_slice {
+            continue;
+        }
+        if channels == 4 {
+            for (bp, cp) in b_slice.as_chunks::<4>().0.iter().zip(c_slice.as_chunks::<4>().0) {
+                if bp != cp && !pixels_match_4(bp, cp, threshold) {
+                    total_changed += 1;
+                }
+            }
+        } else {
+            for (bp, cp) in b_slice.as_chunks::<3>().0.iter().zip(c_slice.as_chunks::<3>().0) {
+                if bp != cp && !pixels_match_3(bp, cp, threshold) {
+                    total_changed += 1;
+                }
             }
         }
     }
 
-    if changed.is_empty() {
-        return Ok(None);
+    if total_changed == 0 {
+        return None;
     }
 
-    let samples = subsample(&changed, MAX_SAMPLES);
-    let coarse_samples = subsample(&changed, COARSE_SAMPLES);
-    let max_s = options.max_shift as i32;
+    // Pass 2: collect only the exact subsampled points (pre-packed with their baseline pixel).
+    let step = if total_changed <= MAX_SAMPLES {
+        1
+    } else {
+        total_changed / MAX_SAMPLES
+    };
+    let coarse_step = if total_changed <= COARSE_SAMPLES {
+        1
+    } else {
+        total_changed / COARSE_SAMPLES
+    };
 
-    let score_samples = |pts: &[(i32, i32)], dx: i32, dy: i32| -> u64 {
+    let mut samples: Vec<Sample> = Vec::with_capacity(total_changed.min(MAX_SAMPLES));
+    let mut coarse_samples: Vec<Sample> = Vec::with_capacity(total_changed.min(COARSE_SAMPLES));
+    let mut seen: usize = 0;
+    let mut next_sample: usize = 0;
+    let mut next_coarse: usize = 0;
+
+    'collect: for y in bounds.y0..bounds.y1 {
+        let row = y as usize * row_stride;
+        let b_slice = &base_raw[row + x0_b..row + x1_b];
+        let c_slice = &curr_raw[row + x0_b..row + x1_b];
+        if b_slice == c_slice {
+            continue;
+        }
+        for x in bounds.x0..bounds.x1 {
+            let off = (x - bounds.x0) as usize * channels;
+            let bp = &b_slice[off..off + channels];
+            let cp = &c_slice[off..off + channels];
+            let changed = if channels == 4 {
+                bp != cp && !pixels_match_4(bp, cp, threshold)
+            } else {
+                bp != cp && !pixels_match_3(bp, cp, threshold)
+            };
+            if changed {
+                let want_s = seen == next_sample && samples.len() < MAX_SAMPLES;
+                let want_c = seen == next_coarse && coarse_samples.len() < COARSE_SAMPLES;
+                if want_s || want_c {
+                    let px = if channels == 4 {
+                        [bp[0], bp[1], bp[2], bp[3]]
+                    } else {
+                        [bp[0], bp[1], bp[2], 255]
+                    };
+                    let s = Sample {
+                        x: x as i32,
+                        y: y as i32,
+                        px,
+                    };
+                    if want_s {
+                        samples.push(s);
+                        next_sample += step;
+                    }
+                    if want_c {
+                        coarse_samples.push(s);
+                        next_coarse += coarse_step;
+                    }
+                    if samples.len() == MAX_SAMPLES && coarse_samples.len() == COARSE_SAMPLES {
+                        break 'collect;
+                    }
+                }
+                seen += 1;
+            }
+        }
+    }
+
+    let max_s = options.max_shift as i32;
+    let wi = w as u32;
+    let hi = h as u32;
+
+    // Exact branch-and-bound scorer: stops as soon as reaching `min_needed` becomes impossible.
+    let score_bounded = |pts: &[Sample], dx: i32, dy: i32, min_needed: u64| -> u64 {
+        let total = pts.len() as u64;
+        if min_needed > total {
+            return 0;
+        }
+        let max_misses = total - min_needed;
         let mut matched: u64 = 0;
-        let wi = w as i32;
-        let hi = h as i32;
-        for &(x, y) in pts {
-            let nx = x + dx;
-            let ny = y + dy;
-            if nx >= 0 && nx < wi && ny >= 0 && ny < hi {
-                let bi = (y as usize * w + x as usize) * 4;
-                let ci = (ny as usize * w + nx as usize) * 4;
-                if pixels_match(&base_raw[bi..bi + 4], &curr_raw[ci..ci + 4], threshold) {
-                    matched += 1;
+        let mut misses: u64 = 0;
+
+        if channels == 4 {
+            for s in pts {
+                let nx = s.x.wrapping_add(dx) as u32;
+                let ny = s.y.wrapping_add(dy) as u32;
+                if nx < wi && ny < hi {
+                    let ci = (ny as usize * w + nx as usize) * 4;
+                    if pixels_match_4(&s.px, &curr_raw[ci..ci + 4], threshold) {
+                        matched += 1;
+                        continue;
+                    }
+                }
+                misses += 1;
+                if misses > max_misses {
+                    return 0;
+                }
+            }
+        } else {
+            for s in pts {
+                let nx = s.x.wrapping_add(dx) as u32;
+                let ny = s.y.wrapping_add(dy) as u32;
+                if nx < wi && ny < hi {
+                    let ci = (ny as usize * w + nx as usize) * 3;
+                    if pixels_match_3(&s.px, &curr_raw[ci..ci + 3], threshold) {
+                        matched += 1;
+                        continue;
+                    }
+                }
+                misses += 1;
+                if misses > max_misses {
+                    return 0;
                 }
             }
         }
@@ -119,16 +252,28 @@ pub fn detect(
         if d == 0 {
             continue;
         }
-        let sv = score_samples(&samples, 0, d);
-        if sv > best_score || (sv == best_score && sv > 0 && d.abs() < best_dx.abs() + best_dy.abs())
-        {
+        let dist = d.abs();
+        let best_dist = best_dx.abs() + best_dy.abs();
+        let min_v = if best_score > 0 && dist < best_dist {
+            best_score
+        } else {
+            best_score + 1
+        };
+        let sv = score_bounded(&samples, 0, d, min_v);
+        if sv > best_score || (sv == best_score && sv > 0 && dist < best_dist) {
             best_score = sv;
             best_dx = 0;
             best_dy = d;
         }
-        let sh = score_samples(&samples, d, 0);
-        if sh > best_score || (sh == best_score && sh > 0 && d.abs() < best_dx.abs() + best_dy.abs())
-        {
+
+        let best_dist = best_dx.abs() + best_dy.abs();
+        let min_h = if best_score > 0 && dist < best_dist {
+            best_score
+        } else {
+            best_score + 1
+        };
+        let sh = score_bounded(&samples, d, 0, min_h);
+        if sh > best_score || (sh == best_score && sh > 0 && dist < best_dist) {
             best_score = sh;
             best_dx = d;
             best_dy = 0;
@@ -144,7 +289,7 @@ pub fn detect(
         let mut dx = -max_s;
         while dx <= max_s {
             if dx != 0 && dy != 0 {
-                let s = score_samples(&coarse_samples, dx, dy);
+                let s = score_bounded(&coarse_samples, dx, dy, coarse_best + 1);
                 if s > coarse_best {
                     coarse_best = s;
                     coarse_dx = dx;
@@ -166,12 +311,15 @@ pub fn detect(
                 if rx == 0 && ry == 0 {
                     continue;
                 }
-                let s = score_samples(&samples, rx, ry);
-                if s > best_score
-                    || (s == best_score
-                        && s > 0
-                        && rx.abs() + ry.abs() < best_dx.abs() + best_dy.abs())
-                {
+                let dist = rx.abs() + ry.abs();
+                let best_dist = best_dx.abs() + best_dy.abs();
+                let min_r = if best_score > 0 && dist < best_dist {
+                    best_score
+                } else {
+                    best_score + 1
+                };
+                let s = score_bounded(&samples, rx, ry, min_r);
+                if s > best_score || (s == best_score && s > 0 && dist < best_dist) {
                     best_score = s;
                     best_dx = rx;
                     best_dy = ry;
@@ -181,7 +329,7 @@ pub fn detect(
     }
 
     if best_score == 0 || (best_dx == 0 && best_dy == 0) {
-        return Ok(None);
+        return None;
     }
 
     // 3. Exact full verification across the overlapping area of `bounds`.
@@ -191,46 +339,77 @@ pub fn detect(
     let y_end = (bounds.y1 as i32).min(img_h as i32 - best_dy).max(0) as u32;
 
     if x_start >= x_end || y_start >= y_end {
-        return Ok(None);
+        return None;
     }
 
-    let mut overlap_total: u64 = 0;
+    let span_pixels = (x_end - x_start) as u64;
+    let overlap_total = span_pixels * (y_end - y_start) as u64;
     let mut changed_before: u64 = 0;
     let mut changed_after: u64 = 0;
     let mut newly_matched_changed: u64 = 0;
 
+    let xb0 = x_start as usize * channels;
+    let xb1 = x_end as usize * channels;
+    let xc0 = (x_start as i32 + best_dx) as usize * channels;
+    let xc1 = (x_end as i32 + best_dx) as usize * channels;
+
     for y in y_start..y_end {
         let ny = (y as i32 + best_dy) as usize;
-        let row_b = y as usize * w * 4;
-        let row_c_shifted = ny * w * 4;
-        for x in x_start..x_end {
-            let nx = (x as i32 + best_dx) as usize;
-            let bi = row_b + x as usize * 4;
-            let ci_shifted = row_c_shifted + nx * 4;
+        let b_row = &base_raw[y as usize * row_stride + xb0..y as usize * row_stride + xb1];
+        let c_row = &curr_raw[y as usize * row_stride + xb0..y as usize * row_stride + xb1];
+        let cs_row = &curr_raw[ny * row_stride + xc0..ny * row_stride + xc1];
 
-            overlap_total += 1;
-            let matched_before =
-                pixels_match(&base_raw[bi..bi + 4], &curr_raw[bi..bi + 4], threshold);
-            let matched_after = pixels_match(
-                &base_raw[bi..bi + 4],
-                &curr_raw[ci_shifted..ci_shifted + 4],
-                threshold,
-            );
+        let eq_before = b_row == c_row;
+        let eq_after = b_row == cs_row;
+        if eq_before && eq_after {
+            continue;
+        }
 
-            if !matched_before {
-                changed_before += 1;
-                if matched_after {
-                    newly_matched_changed += 1;
+        if channels == 4 {
+            for ((bp, cp), csp) in b_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(c_row.as_chunks::<4>().0)
+                .zip(cs_row.as_chunks::<4>().0)
+            {
+                let matched_before = eq_before || bp == cp || pixels_match_4(bp, cp, threshold);
+                let matched_after = eq_after || bp == csp || pixels_match_4(bp, csp, threshold);
+                if !matched_before {
+                    changed_before += 1;
+                    if matched_after {
+                        newly_matched_changed += 1;
+                    }
+                }
+                if !matched_after {
+                    changed_after += 1;
                 }
             }
-            if !matched_after {
-                changed_after += 1;
+        } else {
+            for ((bp, cp), csp) in b_row
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(c_row.as_chunks::<3>().0)
+                .zip(cs_row.as_chunks::<3>().0)
+            {
+                let matched_before = eq_before || bp == cp || pixels_match_3(bp, cp, threshold);
+                let matched_after = eq_after || bp == csp || pixels_match_3(bp, csp, threshold);
+                if !matched_before {
+                    changed_before += 1;
+                    if matched_after {
+                        newly_matched_changed += 1;
+                    }
+                }
+                if !matched_after {
+                    changed_after += 1;
+                }
             }
         }
     }
 
     if overlap_total == 0 || changed_before == 0 {
-        return Ok(None);
+        return None;
     }
 
     // Net reduction in changed pixels across the overlap (prevents false
@@ -244,25 +423,17 @@ pub fn detect(
     let explained = net_explained.min(changed_explained);
 
     if explained < options.min_explained {
-        return Ok(None);
+        return None;
     }
 
     let match_ratio = (overlap_total - changed_after) as f64 / overlap_total as f64;
 
-    Ok(Some(Shift {
+    Some(Shift {
         dx: best_dx,
         dy: best_dy,
         match_ratio,
         explained,
-    }))
-}
-
-fn subsample(points: &[(i32, i32)], max: usize) -> Vec<(i32, i32)> {
-    if points.len() <= max {
-        return points.to_vec();
-    }
-    let step = points.len() / max;
-    points.iter().step_by(step).take(max).copied().collect()
+    })
 }
 
 #[cfg(test)]
