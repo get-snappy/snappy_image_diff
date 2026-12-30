@@ -1,3 +1,4 @@
+mod compare;
 mod decode;
 mod fit;
 mod regions;
@@ -5,11 +6,9 @@ mod shift;
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{imageops, DynamicImage, ImageEncoder, RgbaImage};
-use image_compare::Algorithm;
 use rustler::types::atom::{self, Atom};
 use rustler::{Binary, Encoder, Env, NewBinary, NifMap, NifResult, Term};
-use std::fs::File;
-use std::io::BufWriter;
+use std::path::Path;
 
 rustler::atoms! {
     decode_error,
@@ -23,17 +22,15 @@ rustler::atoms! {
     encode_error,
 }
 
-fn save_fast_png(image: &DynamicImage, path: &str) -> Result<(), ()> {
-    let file = File::create(path).map_err(|_| ())?;
-    let writer = BufWriter::new(file);
-    PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Adaptive)
-        .write_image(
-            image.as_bytes(),
-            image.width(),
-            image.height(),
-            image.color().into(),
-        )
-        .map_err(|_| ())
+impl From<compare::Error> for Atom {
+    fn from(error: compare::Error) -> Atom {
+        match error {
+            compare::Error::Baseline => baseline_image_not_found(),
+            compare::Error::Comparison => comparison_image_not_found(),
+            compare::Error::DimensionMismatch => dimension_mismatch(),
+            compare::Error::Write => write_failure(),
+        }
+    }
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -43,75 +40,27 @@ pub fn diff<'a>(
     after_path: &str,
     output_path: &str,
 ) -> NifResult<Term<'a>> {
-    let before = match image::open(before_path) {
-        Ok(image) => image.to_rgb8(),
-        Err(_) => return Ok((atom::error(), baseline_image_not_found()).encode(env)),
-    };
-
-    let after = match image::open(after_path) {
-        Ok(image) => image.to_rgb8(),
-        Err(_) => return Ok((atom::error(), comparison_image_not_found()).encode(env)),
-    };
-
-    if before.dimensions() != after.dimensions() {
-        return Ok((atom::error(), dimension_mismatch()).encode(env));
-    }
-
-    if before.as_raw() == after.as_raw() {
-        return Ok((atom::ok(), images_match()).encode(env));
-    }
-
-    match image_compare::rgb_similarity_structure(&Algorithm::RootMeanSquared, &before, &after) {
-        Ok(result) => {
-            if result.score == 1.0 {
-                return Ok((atom::ok(), images_match()).encode(env));
-            } else {
-                let output_file = format!("{}.png", output_path);
-                let diff_image = result.image.to_color_map();
-                match save_fast_png(&diff_image, &output_file) {
-                    Ok(_) => {
-                        return Ok(
-                            (atom::error(), different(), result.score, output_file).encode(env)
-                        )
-                    }
-                    Err(_) => return Ok((atom::error(), write_failure()).encode(env)),
-                }
-            }
-        }
-        Err(_) => return Ok((atom::error(), dimension_mismatch()).encode(env)),
-    }
+    let output_file = format!("{}.png", output_path);
+    let result = compare::compare(
+        Path::new(before_path),
+        Path::new(after_path),
+        Some(Path::new(&output_file)),
+    );
+    Ok(match result {
+        Ok(None) => (atom::ok(), images_match()).encode(env),
+        Ok(Some(score)) => (atom::error(), different(), score, output_file).encode(env),
+        Err(error) => (atom::error(), Atom::from(error)).encode(env),
+    })
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
 pub fn score<'a>(env: Env<'a>, before_path: &str, after_path: &str) -> NifResult<Term<'a>> {
-    let before = match image::open(before_path) {
-        Ok(image) => image.to_rgb8(),
-        Err(_) => return Ok((atom::error(), baseline_image_not_found()).encode(env)),
-    };
-
-    let after = match image::open(after_path) {
-        Ok(image) => image.to_rgb8(),
-        Err(_) => return Ok((atom::error(), comparison_image_not_found()).encode(env)),
-    };
-
-    if before.dimensions() != after.dimensions() {
-        return Ok((atom::error(), dimension_mismatch()).encode(env));
-    }
-
-    if before.as_raw() == after.as_raw() {
-        return Ok((atom::ok(), images_match()).encode(env));
-    }
-
-    match image_compare::rgb_similarity_structure(&Algorithm::RootMeanSquared, &before, &after) {
-        Ok(result) => {
-            if result.score == 1.0 {
-                return Ok((atom::ok(), images_match()).encode(env));
-            } else {
-                return Ok((atom::error(), different(), result.score).encode(env));
-            }
-        }
-        Err(_) => return Ok((atom::error(), dimension_mismatch()).encode(env)),
-    }
+    let result = compare::compare(Path::new(before_path), Path::new(after_path), None);
+    Ok(match result {
+        Ok(None) => (atom::ok(), images_match()).encode(env),
+        Ok(Some(score)) => (atom::error(), different(), score).encode(env),
+        Err(error) => (atom::error(), Atom::from(error)).encode(env),
+    })
 }
 
 #[derive(NifMap)]
