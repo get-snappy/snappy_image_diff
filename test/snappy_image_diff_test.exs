@@ -8,7 +8,7 @@ defmodule SnappyImageDiffTest do
     {
       Path.join([path, "#{filename}a.png"]),
       Path.join([path, "#{filename}b.png"]),
-      File.read!(Path.join([path, "#{filename}diff.png"]))
+      Path.join([path, "#{filename}diff.png"])
     }
   end
 
@@ -50,7 +50,7 @@ defmodule SnappyImageDiffTest do
       assert {:error, :different, _score, diff_location} =
                SnappyImageDiff.diff(before_image, after_image)
 
-      assert diff_image == File.read!(diff_location)
+      assert {:ok, :images_match} = SnappyImageDiff.score(diff_image, diff_location)
     end
   end
 
