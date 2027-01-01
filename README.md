@@ -7,7 +7,7 @@ Elixir wrapper for [image-compare](https://github.com/ChrisRega/image-compare).
 ```elixir
 def deps do
   [
-    {:snappy_image_diff, "~> 0.4.0"}
+    {:snappy_image_diff, "~> 0.6.0"}
   ]
 end
 ```
@@ -39,6 +39,16 @@ difference (0-255). Pass `enlarge_below: 128` to enlarge crops whose long edge i
 shorter than 128px with nearest-neighbour, so small changes stay legible; each
 region's `scale` says by how much.
 
+Estimate how far content moved between two PNG binaries:
+
+```elixir
+{:ok, %{dx: dx, dy: dy}} = SnappyImageDiff.detect_shift(baseline_png, current_png)
+```
+
+A positive `dy` means content moved down. The result is `{:ok, nil}` when the images
+are identical or no shift explains the change. Pass `region: %{x: x, y: y, width: w, height: h}`
+to check a single region.
+
 Downscale a PNG binary so its long edge fits a limit:
 
 ```elixir
@@ -49,15 +59,13 @@ See the docs for options and return values.
 
 ## Publishing
 
-Bump `@version` in `mix.exs`, then push a tag with that version. CI builds the NIFs
-and attaches them to a GitHub release. Once it has finished, download them and
-generate the checksum file
+Bump `@version` in `mix.exs` and merge to `main`. If that version has no tag yet, CI
+builds the NIFs, creates the tag and GitHub release, and publishes to Hex.
 
-`mix rustler_precompiled.download SnappyImageDiff --all --print`
+After a version bump, refresh the local checksum file so that `mix test` can use the
+precompiled NIF:
 
-Then publish to Hex
-
-`mix hex.publish`
+`FORCE_COMPILE=1 mix rustler_precompiled.download SnappyImageDiff --only-local`
 
 ## License
 
